@@ -237,6 +237,118 @@ impl MetadataClient {
         }))
     }
 
+    /// Names of the episode a `tt…:season:episode` or `tmdb:…:season:episode`
+    /// ID points at: Czech then English from TMDB when configured, otherwise
+    /// Cinemeta's. Used to recognise pack files such as `01. Rovina.mkv`.
+    /// Placeholders (`Episode 3`, `Epizoda 3`) are dropped, and lookup
+    /// failures yield an empty list since the names are only a hint.
+    pub async fn lookup_episode_titles(&self, stremio_id: &str) -> Vec<String> {
+        let parsed = ParsedStremioId::parse(stremio_id);
+        let (Some(season), Some(episode)) = (parsed.season, parsed.episode) else {
+            return Vec::new();
+        };
+        let mut titles = Vec::new();
+        if self.config.tmdb_api_key.is_some() {
+            if let Some(tv_id) = self.tmdb_tv_id(&parsed.base_id).await {
+                titles = self.tmdb_episode_titles(&tv_id, season, episode).await;
+            }
+        }
+        if titles.is_empty() && parsed.base_id.starts_with("tt") {
+            titles = self
+                .cinemeta_episode_titles(&parsed.base_id, season, episode)
+                .await;
+        }
+        dedupe_non_empty(
+            titles
+                .into_iter()
+                .filter(|title| !is_placeholder_episode_title(title))
+                .map(Some),
+        )
+    }
+
+    async fn tmdb_tv_id(&self, base_id: &str) -> Option<String> {
+        if let Some(id) = base_id.strip_prefix("tmdb:") {
+            return Some(id.to_string());
+        }
+        let api_key = self.config.tmdb_api_key.as_deref()?;
+        let url = format!(
+            "{}/find/{base_id}",
+            self.config.tmdb_url.trim_end_matches('/')
+        );
+        let body = self
+            .get_json(
+                &url,
+                &[("api_key", api_key), ("external_source", "imdb_id")],
+            )
+            .await?;
+        let id = first_array_item(&body, "tv_results")?.get("id")?;
+        id.as_u64()
+            .map(|id| id.to_string())
+            .or_else(|| id.as_str().map(str::to_string))
+    }
+
+    async fn tmdb_episode_titles(&self, tv_id: &str, season: u32, episode: u32) -> Vec<String> {
+        let Some(api_key) = self.config.tmdb_api_key.as_deref() else {
+            return Vec::new();
+        };
+        let url = format!(
+            "{}/tv/{tv_id}/season/{season}/episode/{episode}",
+            self.config.tmdb_url.trim_end_matches('/')
+        );
+        let (cs, en) = join(
+            self.get_json(&url, &[("api_key", api_key), ("language", "cs")]),
+            self.get_json(&url, &[("api_key", api_key), ("language", "en-US")]),
+        )
+        .await;
+        [cs, en]
+            .iter()
+            .flatten()
+            .filter_map(|body| string_value_at(body, &["name"]))
+            .collect()
+    }
+
+    async fn cinemeta_episode_titles(
+        &self,
+        imdb_id: &str,
+        season: u32,
+        episode: u32,
+    ) -> Vec<String> {
+        let url = format!(
+            "{}/meta/series/{imdb_id}.json",
+            self.config.cinemeta_url.trim_end_matches('/')
+        );
+        let Some(body) = self.get_json(&url, &[]).await else {
+            return Vec::new();
+        };
+        let number = |video: &Value, key: &str| video.get(key).and_then(Value::as_u64);
+        body.pointer("/meta/videos")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|video| {
+                number(video, "season") == Some(u64::from(season))
+                    && number(video, "episode") == Some(u64::from(episode))
+            })
+            .filter_map(|video| {
+                string_value_at(video, &["name"]).or_else(|| string_value_at(video, &["title"]))
+            })
+            .collect()
+    }
+
+    async fn get_json(&self, url: &str, query: &[(&str, &str)]) -> Option<Value> {
+        self.http
+            .get(url)
+            .query(query)
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?
+            .json::<Value>()
+            .await
+            .ok()
+    }
+
     async fn lookup_cinemeta(
         &self,
         content_type: &str,
@@ -509,6 +621,21 @@ pub fn merge_wikidata_titles(mut info: TitleInfo, titles: Option<WikidataTitles>
     info
 }
 
+/// `Episode 3`, `Epizoda #3`, `3. díl`, `Episode 1.3`: generated names that
+/// say nothing beyond the number.
+fn is_placeholder_episode_title(title: &str) -> bool {
+    let lowered = title.to_lowercase();
+    lowered
+        .split(|char: char| !char.is_alphanumeric())
+        .filter(|word| !word.is_empty() && !word.chars().all(|char| char.is_ascii_digit()))
+        .all(|word| {
+            matches!(
+                word,
+                "episode" | "epizoda" | "epizóda" | "ep" | "díl" | "dil" | "diel" | "část" | "cast"
+            )
+        })
+}
+
 fn first_array_item<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     value.get(key)?.as_array()?.first()
 }
@@ -717,5 +844,85 @@ mod tests {
         assert_eq!(info.title_cs.as_deref(), Some("Na plech"));
         assert_eq!(info.title_en.as_deref(), Some("Do the Mæth"));
         assert_eq!(info.year.as_deref(), Some("2025"));
+    }
+
+    #[tokio::test]
+    async fn episode_titles_come_from_tmdb_then_cinemeta_without_placeholders() {
+        use axum::{extract::Query, routing::get, Json, Router};
+        use std::collections::HashMap;
+
+        let app = Router::new()
+            .route(
+                "/find/tt6350196",
+                get(|| async { Json(json!({ "tv_results": [{ "id": 70459 }] })) }),
+            )
+            .route(
+                "/tv/70459/season/1/episode/1",
+                get(|Query(params): Query<HashMap<String, String>>| async move {
+                    match params.get("language").map(String::as_str) {
+                        Some("cs") => Json(json!({ "name": "Rovina" })),
+                        _ => Json(json!({ "name": "Episode 1" })),
+                    }
+                }),
+            )
+            .route(
+                "/meta/series/tt0903747.json",
+                get(|| async {
+                    Json(json!({ "meta": { "videos": [
+                        { "season": 1, "episode": 1, "name": "Pilot" },
+                        { "season": 1, "episode": 2, "name": "Cat's in the Bag..." }
+                    ] } }))
+                }),
+            )
+            .route(
+                "/meta/series/tt6350196.json",
+                get(|| async {
+                    Json(json!({ "meta": { "videos": [
+                        { "season": 1, "episode": 1, "title": "Episode 1" }
+                    ] } }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let with_tmdb = MetadataClient::new(MetadataConfig {
+            cinemeta_url: base.clone(),
+            tmdb_url: base.clone(),
+            tmdb_api_key: Some("key".to_string()),
+            ..MetadataConfig::default()
+        });
+        assert_eq!(
+            with_tmdb.lookup_episode_titles("tt6350196:1:1").await,
+            vec!["Rovina".to_string()]
+        );
+        // TMDB does not know the show: Cinemeta fills in.
+        assert_eq!(
+            with_tmdb.lookup_episode_titles("tt0903747:1:2").await,
+            vec!["Cat's in the Bag...".to_string()]
+        );
+
+        let without_tmdb = MetadataClient::new(MetadataConfig {
+            cinemeta_url: base,
+            ..MetadataConfig::default()
+        });
+        assert!(without_tmdb
+            .lookup_episode_titles("tt6350196:1:1")
+            .await
+            .is_empty());
+        assert!(without_tmdb
+            .lookup_episode_titles("tt6350196")
+            .await
+            .is_empty());
+    }
+
+    #[test]
+    fn placeholder_episode_titles_are_recognised() {
+        for title in ["Episode 3", "Epizoda #3", "3. díl", "Episode 1.3", "Díl 12"] {
+            assert!(is_placeholder_episode_title(title), "{title}");
+        }
+        for title in ["Rovina", "Pilotní díl", "Episode of Doom"] {
+            assert!(!is_placeholder_episode_title(title), "{title}");
+        }
     }
 }
